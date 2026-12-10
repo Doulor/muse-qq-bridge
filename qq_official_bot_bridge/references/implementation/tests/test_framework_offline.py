@@ -16,6 +16,7 @@ import tempfile
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 SCRATCH = Path(tempfile.mkdtemp(prefix="qqbridge-fw-test-"))
 os.environ["QQ_BRIDGE_HOME"] = str(SCRATCH)
@@ -127,6 +128,102 @@ async def t_personal_routing():
     await bridge2.on_message_event("C2C_MESSAGE_CREATE", {"author": {}})
     check("personal: blocklisted sender dropped even if allowlisted",
           not (daemon.INBOX / "M3.json").exists())
+
+
+async def t_quick_commands():
+    fresh_dirs()
+    bridge, api = make_bridge()
+    patch_parser(bridge, fake_event(msg_id="Q1", sender="OWNER1", chat_id="OWNER1",
+                                    content="ping"))
+    await bridge.on_message_event("C2C_MESSAGE_CREATE", {"author": {}})
+    rec = json.loads((daemon.INBOX / "Q1.json").read_text())
+    check("quick: ping record marked quick_command", rec.get("quick_command") is True)
+    out = daemon.OUTBOX / "Q1.json"
+    check("quick: daemon wrote the pong reply itself", out.exists()
+          and "pong" in out.read_text())
+    await bridge._handle_outbox_file(out)
+    check("quick: pong sent through the pipeline",
+          any("pong" in str(s.get("content")) for s in api.sent)
+          and len(list(daemon.DONE.glob("Q1.SENT"))) == 1)
+    patch_parser(bridge, fake_event(msg_id="Q2", sender="OWNER1", chat_id="OWNER1",
+                                    content="状态"))
+    await bridge.on_message_event("C2C_MESSAGE_CREATE", {"author": {}})
+    check("quick: 状态 answered by daemon",
+          (daemon.OUTBOX / "Q2.json").exists()
+          and "桥状态" in (daemon.OUTBOX / "Q2.json").read_text())
+    bridge_named, _ = make_bridge({"agent_name": "小助手"})
+    help_text = bridge_named._quick_command_reply("帮助")
+    default_help = bridge._quick_command_reply("帮助")
+    check("quick: help uses configured agent_name, no hardcoded name",
+          help_text is not None and "小助手" in help_text
+          and "Muse" not in help_text
+          and default_help is not None and "Muse" in default_help)
+    patch_parser(bridge, fake_event(msg_id="Q3", sender="OWNER1", chat_id="OWNER1",
+                                    content="状态怎么样"))
+    await bridge.on_message_event("C2C_MESSAGE_CREATE", {"author": {}})
+    check("quick: non-exact text still goes to the agent",
+          (daemon.INBOX / "Q3.json").exists()
+          and not (daemon.OUTBOX / "Q3.json").exists())
+
+
+class FakeDownloader:
+    async def download_image(self, url, content_type, original_name=""):
+        return "/cache/img_test.png"
+
+    async def download_document(self, url, original_name=""):
+        return "/cache/doc_test.bin"
+
+
+def make_attachment(filename="pic.png", content_type="image/png",
+                    url="https://cdn.example/pic.png", size=1024):
+    from types import SimpleNamespace
+    return SimpleNamespace(filename=filename, content_type=content_type,
+                           resolved_url=url, size=size, width=10, height=10,
+                           voice_wav_url="")
+
+
+async def t_predownload():
+    fresh_dirs()
+    bridge, api = make_bridge()
+    bridge.downloader = FakeDownloader()
+    ev = fake_event(msg_id="P1", sender="OWNER1", chat_id="OWNER1", content="")
+    ev.attachments = [make_attachment()]
+    patch_parser(bridge, ev)
+    await bridge.on_message_event("C2C_MESSAGE_CREATE", {"author": {}})
+    await asyncio.sleep(0.2)
+    rec = json.loads((daemon.INBOX / "P1.json").read_text())
+    check("predownload: local_path patched into the record",
+          rec["attachments"][0].get("local_path") == "/cache/img_test.png")
+    bridge2, _ = make_bridge({"predownload_max_bytes": 10})
+    bridge2.downloader = FakeDownloader()
+    ev2 = fake_event(msg_id="P2", sender="OWNER1", chat_id="OWNER1", content="")
+    ev2.attachments = [make_attachment(size=99999)]
+    patch_parser(bridge2, ev2)
+    await bridge2.on_message_event("C2C_MESSAGE_CREATE", {"author": {}})
+    await asyncio.sleep(0.2)
+    rec2 = json.loads((daemon.INBOX / "P2.json").read_text())
+    check("predownload: oversize attachment skipped",
+          "local_path" not in rec2["attachments"][0])
+
+    class SlowDownloader:
+        async def download_image(self, url, content_type, original_name=""):
+            await asyncio.sleep(30)
+            return "/cache/never.png"
+
+        async def download_document(self, url, original_name=""):
+            await asyncio.sleep(30)
+            return "/cache/never.bin"
+
+    bridge3, _ = make_bridge({"predownload_timeout_seconds": 1})
+    bridge3.downloader = SlowDownloader()
+    ev3 = fake_event(msg_id="P3", sender="OWNER1", chat_id="OWNER1", content="")
+    ev3.attachments = [make_attachment()]
+    patch_parser(bridge3, ev3)
+    await bridge3.on_message_event("C2C_MESSAGE_CREATE", {"author": {}})
+    await asyncio.sleep(1.6)
+    rec3 = json.loads((daemon.INBOX / "P3.json").read_text())
+    check("predownload: slow CDN times out, no local_path, no hang",
+          "local_path" not in rec3["attachments"][0])
 
 
 async def t_owner_reply_flow():
@@ -280,14 +377,168 @@ async def t_actions_v32():
               result.get("ok") is True and expect in api.requests)
 
 
+class FakeWS:
+    def __init__(self):
+        self.stopped = False
+        self.started = []
+        self.stop_raises = False
+
+    async def async_stop(self):
+        self.stopped = True
+        if self.stop_raises:
+            raise RuntimeError("stop boom")
+
+    def start(self, url, loop):
+        self.started.append(url)
+
+
+class FakeGatewayAPI:
+    def __init__(self, url="wss://example.invalid/ws"):
+        self.url = url
+        self.raise_on_url = False
+
+    async def get_gateway_url(self):
+        if self.raise_on_url:
+            raise RuntimeError("no gateway")
+        return self.url
+
+
+async def t_gateway_recovery():
+    fresh_dirs()
+    # Decision rule (pure): down time, initial-connect guard, cooldown.
+    base = dict(healthy=False, ever_ready=True, down_since=100.0, now=300.0,
+                threshold=120.0, last_restart=0.0, backoff=60.0)
+    check("recovery: down past threshold + cooldown -> restart",
+          daemon.should_restart_gateway(**base) is True)
+    check("recovery: down under threshold -> no restart",
+          daemon.should_restart_gateway(**{**base, "now": 200.0}) is False)
+    check("recovery: healthy -> no restart",
+          daemon.should_restart_gateway(**{**base, "healthy": True}) is False)
+    check("recovery: never ready -> no restart (initial connect)",
+          daemon.should_restart_gateway(**{**base, "ever_ready": False}) is False)
+    check("recovery: cooldown not passed -> no restart",
+          daemon.should_restart_gateway(
+              **{**base, "last_restart": 280.0, "backoff": 60.0}) is False)
+    check("recovery: no down_since -> no restart",
+          daemon.should_restart_gateway(**{**base, "down_since": None}) is False)
+
+    # restart_gateway_client with fake WS + API.
+    loop = asyncio.get_running_loop()
+    ws = FakeWS()
+    api = FakeGatewayAPI()
+    ok = await daemon.restart_gateway_client(ws, api, loop)
+    check("recovery: restart stops old client and starts fresh",
+          ok is True and ws.stopped and ws.started == ["wss://example.invalid/ws"])
+    ws2 = FakeWS()
+    api2 = FakeGatewayAPI()
+    api2.raise_on_url = True
+    ok2 = await daemon.restart_gateway_client(ws2, api2, loop)
+    check("recovery: gateway URL failure -> False, no start",
+          ok2 is False and ws2.stopped and ws2.started == [])
+    ws3 = FakeWS()
+    ws3.stop_raises = True
+    api3 = FakeGatewayAPI()
+    ok3 = await daemon.restart_gateway_client(ws3, api3, loop)
+    check("recovery: async_stop failure does not block restart",
+          ok3 is True and ws3.started == ["wss://example.invalid/ws"])
+
+    # Bridge gateway state transitions + heartbeat payload.
+    bridge, _ = make_bridge()
+    check("recovery: gateway starts never-ready",
+          bridge.gateway_down_since is None and bridge.ever_ready is False)
+    bridge.on_ready(SimpleNamespace(
+        user=SimpleNamespace(id="BOT1", user_openid="OPEN1")))
+    check("recovery: on_ready marks ever_ready and captures ids",
+          bridge.ever_ready is True and bridge.gateway_down_since is None
+          and "BOT1" in bridge.bot_openids)
+    payload = bridge.heartbeat_payload()
+    check("recovery: heartbeat reports gateway up",
+          payload["gateway_ready"] is True and payload["gateway_down_s"] == 0)
+    bridge.on_disconnected()
+    check("recovery: on_disconnected clears ids and stamps down_since",
+          not bridge.bot_openids and bridge.gateway_down_since is not None)
+    payload = bridge.heartbeat_payload()
+    check("recovery: heartbeat reports gateway down",
+          payload["gateway_ready"] is False and payload["gateway_down_s"] >= 0)
+    bridge.on_ready(SimpleNamespace(
+        user=SimpleNamespace(id="BOT1", user_openid="OPEN1")))
+    check("recovery: second on_ready restores gateway",
+          bridge.ever_ready is True and "BOT1" in bridge.bot_openids)
+
+    # Admin POST /api/restart-gateway.
+    calls = {"restart": []}
+
+    def restart_gateway():
+        calls["restart"].append(True)
+        return True, "requested"
+
+    facade = AdminFacade(
+        status=lambda: {"pid": 1},
+        get_config=lambda: dict(daemon.DEFAULT_CONFIG),
+        put_config=lambda p: (True, "saved"),
+        events_tail=lambda n: [],
+        queue_push=lambda p: (True, "queued"),
+        restart_gateway=restart_gateway,
+    )
+    server = AdminServer(18798, "test-token", facade)
+    server.start()
+    try:
+        def call(method, path, body=None, token="test-token"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:18798{path}", method=method,
+                data=json.dumps(body).encode() if body is not None else None,
+                headers={"Content-Type": "application/json",
+                         **({"X-Admin-Token": token} if token else {})})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+
+        code, body = call("POST", "/api/restart-gateway", {})
+        check("admin: restart-gateway accepted",
+              code == 200 and body.get("ok") is True and calls["restart"])
+        code, _ = call("POST", "/api/restart-gateway", {}, token=None)
+        check("admin: restart-gateway needs token", code == 401)
+    finally:
+        server.stop()
+
+    # Same route without the callable configured -> 503.
+    facade2 = AdminFacade(
+        status=lambda: {"pid": 1},
+        get_config=lambda: dict(daemon.DEFAULT_CONFIG),
+        put_config=lambda p: (True, "saved"),
+        events_tail=lambda n: [],
+        queue_push=lambda p: (True, "queued"),
+    )
+    server2 = AdminServer(18797, "test-token", facade2)
+    server2.start()
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:18797/api/restart-gateway", method="POST",
+            data=b"{}", headers={"Content-Type": "application/json",
+                                 "X-Admin-Token": "test-token"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                code = resp.status
+        except urllib.error.HTTPError as e:
+            code = e.code
+        check("admin: restart-gateway unconfigured -> 503", code == 503)
+    finally:
+        server2.stop()
+
+
 async def main():
     await t_personal_routing()
+    await t_quick_commands()
+    await t_predownload()
     await t_owner_reply_flow()
     t_sanitize_config()
     await t_reload_config()
     await t_actions()
     await t_actions_v32()
     t_admin_http()
+    await t_gateway_recovery()
     failed = [n for n, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
     return 1 if failed else 0

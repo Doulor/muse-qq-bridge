@@ -16,6 +16,12 @@ if ! flock -n 9; then
 fi
 
 mkdir -p logs
+
+# Log a signal instead of dying silently: if this supervisor ever stops
+# without a "daemon exited" line in supervisor.log, the trap line is
+# the evidence of what killed it.
+trap 'echo "[run.sh] $(date "+%Y-%m-%d %H:%M:%S %z") got signal; exiting"; exit 143' TERM INT HUP
+
 while true; do
   echo "[run.sh] $(date '+%Y-%m-%d %H:%M:%S %z') starting daemon"
   .venv/bin/python daemon.py >> logs/daemon-stdout.log 2>&1

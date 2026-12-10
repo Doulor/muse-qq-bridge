@@ -6,7 +6,7 @@
 
 - 走文件桥。守护进程只负责收发消息，回复内容由被唤醒的 agent 回合按人格与记忆写出，中间不接任何第三方模型。
 - 只走官方路线。用 QQ 开放平台 Bot API v2 加腾讯官方 `qqbot-agent-sdk`，不用 NapCat、Lagrange 等非官方协议端。
-- 按被动回复窗口设计整条链路。官方文档对窗口自相矛盾（接口页一处写 60 分钟、msg_id 字段写 5 分钟内有效），默认按 5 分钟保守值守：`config.json` 的 `reply_window_seconds` 默认 300，守护进程以自身收到消息的时刻计时，超窗的回复归档 EXPIRED 不发。自己实测过更晚也能发成的，可以调大这个数，但别拿文档的一句话当实测。
+- 按被动回复窗口设计整条链路。官方文档对窗口自相矛盾（接口页一处写 60 分钟、msg_id 字段写 5 分钟内有效）；本机实测约 43 分钟的迟到回复也能发成（2026-11-12），所以 `reply_window_seconds` 默认 600，守护进程以自身收到消息的时刻计时，超窗的回复归档 EXPIRED 不发。
 
 ## 平台侧准备
 
@@ -39,6 +39,7 @@
 - 语音走 SDK 的 STTPipeline。未配置 STT 引擎时回退平台自带的 `asr_refer_text`，转写不到就如实标 `asr_text` 为 null 并在 `asr_note` 写原因，不伪造转写。
 - 按钮交互用 `acknowledge_interaction` 确认。C2C 消息入箱时发 `send_typing` 给用户即时反馈（`config.json` 的 `typing` 可关）——即时反馈用输入状态，不要发预设文案占回复额度。
 - 网关存活自检。SDK 的重连在连接掉线后可能假死（进程还在、心跳 ACK 不再来），daemon 记录最后一次心跳 ACK 时刻，静默超过 `liveness_timeout_seconds`（默认 300）就硬退出，交给监督层拉起新进程。另有 `state/heartbeat.json` 每 20 秒刷新，供看门狗判活。
+- 网关进程内恢复（`gateway_recover_seconds`，默认 120）。SDK 的重连有时在一次 "Reconnecting" 后就彻底没动静了——不重试、不超时、不退出，进程活着、网关已死，等外部看门狗发现要 10 分钟以上。恢复回路盯着网关状态：断开超过阈值就 `async_stop()` 旧客户端、取新网关地址、`start()` 一个新客户端，全程不断进程、不断 inbox/outbox/管理接口，会话按 SDK 的续接逻辑恢复；失败了按退避间隔再试，永不放弃。`POST /api/restart-gateway` 可以手动触发同一次重启（不断进程）。`state/heartbeat.json` 里另有 `gateway_ready` / `gateway_down_s`，看门狗据此在网关断开超过 300 秒时也会拉起重启——心跳文件本身一直刷新，单看它新鲜与否分不出网关死活。
 
 ## 框架 v3：个人专用、动作与管理接口
 
@@ -47,6 +48,8 @@
 - **配置热加载**：daemon 每 5 秒看一次 `config.json` 的 mtime，变了就校验并整体换入（非法值整份拒绝、保留旧配置并记日志）。改配置不用重启；凭据不在热加载范围。
 - **本地管理接口**：`admin_port` > 0 时 daemon 在 127.0.0.1 起一个 HTTP 管理口（`admin.py`，令牌在 `state/admin.token`，请求头 `X-Admin-Token`）：`GET /api/status`、`/api/config`、`/api/events?n=`，`PUT /api/config`（走同一套校验），`POST /api/push`（排一条主动消息）。只绑回环，不要往外暴露。
 - **速度基线**：daemon 侧 outbox/proactive/actions 三个扫描循环都是 1 秒一轮；消息入箱即发 typing；唤醒延迟的大头在 hook 轮询（5 秒是平台下限）。不要把扫描间隔再往上调。
+- **owner 快捷命令**（`quick_commands`，默认开）：owner 私聊精确发 `ping` / `状态` / `status` / `帮助` / `help` 时，daemon 自己经 outbox 管线直回（约 1 秒），不唤醒 agent；记录带 `"quick_command": true`，hook 唤醒的 worker 发现记录已被答复应直接待命。只是近似词（如「状态怎么样」）照常进 agent。帮助文案里 agent 的名字走 `agent_name` 配置（默认 `Muse`），在自己的 config.json 里改成自家 agent 的名字，不要硬编码进代码。
+- **附件预下载**（`predownload_attachments`，默认开，上限 `predownload_max_bytes` 25MB，单附件超时 `predownload_timeout_seconds` 20 秒）：图片/文件附件入箱后 daemon 用 SDK 下载器落到 `state/attachments/`，并把 `local_path` 补进记录的 attachments——agent 读本地文件，不要再自己去拉 QQ CDN 的 url（shell 侧直拉会卡死）。语音不预下载（ASR 管线自己处理）。注意：有些网络环境出口连不上 QQ 媒体 CDN（multimedia.nt.qq.com.cn 直连与代理都超时，本项目实测环境即如此），这种环境里预下载会整单落空并在日志留一行 `predownload: nothing cached ...`，worker 照旧走浏览器看图；换到能通 CDN 的网络部署时这个功能自动生效。
 - **v3.2（2026-11-17 按官方 api-v2 全景目录对账后补齐）**：动作新增 C2C 自定义菜单（`get_menu`/`put_menu`）、指令面板（`list_panels` 等 6 个）、分片上传（prepare/part_finish，C2C 与群各一对）、C2C 流式消息透传（`stream_c2c_message`）、频道接口权限（`get_guild_api_permission`/`demand_guild_api_permission`）、整套群管理（群信息/机器人状态/入群审批/成员禁言/自动审批策略/成员与黑名单——多数要白名单或机器人是群管理员，没权限平台会以 11253/11282 拒绝，如实报）；生命周期事件补录 MESSAGE_REACTION_*、MESSAGE_DELETE、AUDIO_*、SUBSCRIBE_MESSAGE_STATUS、GROUP_JOIN_REQUEST、GROUP_MEMBER_* 等。全景目录见 `references/api-v2-catalog.md`（92 个端点、49+2 个事件，含各 intent 位与权限门槛）。注意：未经平台申请的 intent 不能写进 Identify，未授权 intent 会被平台直接断连（4014）；新事件能否真正收到取决于机器人获批的 intent，不是代码问题。
 
 ## 回信契约（agent 写 outbox）
@@ -72,7 +75,7 @@
 
 ## 验收与排障
 
-- 离线自检：`.venv/bin/python tests/test_bridge_offline.py`（33 项：白名单、绑定、拆条序号去重、额度、过期、重试、致命错误、媒体校验、主动消息重试与召回周期）与 `.venv/bin/python tests/test_framework_offline.py`（29 项：个人路由（陌生人丢弃、黑名单优先）、owner 回复流、配置校验与热加载、动作执行、管理接口鉴权）。不联网不用凭据，两套都要全过。
+- 离线自检：`.venv/bin/python tests/test_bridge_offline.py`（33 项：白名单、绑定、拆条序号去重、额度、过期、重试、致命错误、媒体校验、主动消息重试与召回周期）与 `.venv/bin/python tests/test_framework_offline.py`（36 项：个人路由（陌生人丢弃、黑名单优先）、快捷命令、附件预下载、owner 回复流、配置校验与热加载、动作执行、管理接口鉴权）。不联网不用凭据，两套都要全过。
 - 真机验收顺序：绑定模式确认 pending → 填白名单重启 → 私聊文字往返 → 拆条回复 → 图片附件入箱 → 语音转写 → 主动推送（push.py）→ 杀掉 daemon 看 watchdog 拉起 → 动作文件调 `get_bot_info` 看 result → 非白名单号发一条，确认 daemon 日志是 dropped 且无任何回复。
 - 排障先看三处：`logs/daemon.log`（收发与错误原文）、`done/` 里的标记文件（每条消息的最终结局）、`state/heartbeat.json`（daemon 是否还活着）。网关连不上先查代理环境变量与 NO_PROXY 清洗是否生效。
 - 图片附件的 CDN（multimedia.nt.qq.com.cn）在某些机器上从 shell 网络拉不动（代理 TLS 停滞），这种情况让被唤醒的 agent 改走浏览器取图，别在 shell 里反复 curl 烧回复窗口。

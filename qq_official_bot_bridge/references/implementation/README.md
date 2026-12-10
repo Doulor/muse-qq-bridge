@@ -176,14 +176,19 @@ QQBOT_APP_SECRET=<你的 AppSecret>
 |---|---|---|
 | `allow_openids` | `[]` | 私聊白名单；空 = 绑定模式（首位发信人记入 state/pending.json，确认后填入并重启） |
 | `allow_group_member_openids` | `[]` | 群发信人白名单（member_openid）；空 = 群内成员都可达 |
-| `reply_window_seconds` | 300 | 被动回复窗口守卫，见下节 |
+| `reply_window_seconds` | 600 | 被动回复窗口守卫，见下节 |
 | `max_replies_per_message` | 4 | 单条源消息的被动回复条数上限（含拆条与媒体） |
+| `quick_commands` | true | owner 私聊精确匹配 ping/状态/帮助 时 daemon 直回（不唤醒 agent） |
+| `agent_name` | `Muse` | daemon 对外文案（快捷命令帮助）里 agent 的称呼，改成自家 agent 的名字 |
+| `predownload_attachments` | true | 图片/文件附件入箱后预下载到 `state/attachments/`，记录补 `local_path` |
+| `predownload_max_bytes` | 25000000 | 预下载的附件大小上限 |
 | `proactive_retries` | 3 | 主动消息失败重试次数 |
 | `proactive_retry_delay_seconds` | 5 | 主动消息重试间隔 |
 | `typing` | true | C2C 入箱时发正在输入状态 |
 | `group_full_messages` | false | 是否接收群全量消息 |
 | `heartbeat_seconds` | 20 | heartbeat.json 刷新间隔 |
 | `liveness_timeout_seconds` | 300 | 网关静默多久后硬退出等监督层拉起 |
+| `gateway_recover_seconds` | 120 | 网关断开多久后在进程内重启 WS 客户端（不依赖 SDK 自己的重连；0 = 关闭）。SDK 的重连有时会在一次 "Reconnecting" 后假死，进程还在、网关已死，这个恢复回路会在阈值后自己把连接重建起来 |
 | `block_openids` | `[]` | 任何情况下都直接丢弃的发信人（先于白名单检查） |
 | `actions_enabled` | true | 是否处理 `actions/` 动作文件 |
 | `admin_port` | 0 | 本地管理接口端口（127.0.0.1，令牌 `state/admin.token`）；0 = 关闭。改端口需重启 daemon |
@@ -202,6 +207,7 @@ QQBOT_APP_SECRET=<你的 AppSecret>
 | `PUT /api/config` | 提交补丁 JSON，校验后落盘，热加载随即生效 |
 | `GET /api/events?n=50` | events.jsonl 最近 n 条 |
 | `POST /api/push` | `{"scene","target","content"}` 排一条主动消息 |
+| `POST /api/restart-gateway` | 立即在进程内重启网关 WS 客户端（不断进程、会话续接），用于手动验证恢复回路或网关卡死时手动弹一下 |
 
 平台侧确认：应用需开通「群与 C2C 消息」相关事件订阅
 （`C2C_MESSAGE_CREATE` / `GROUP_AT_MESSAGE_CREATE`，intent
@@ -233,12 +239,12 @@ run.sh 会自动拉起）。
 
 QQ 的被动回复只在原消息发出后的一段窗口内有效。官方文档自相矛盾：
 接口页标题写 60 分钟，同一页 msg_id 字段写「5 分钟内有效」。本桥默
-认按保守的 **5 分钟**守（守护进程以自身收到消息的时刻 `received_at`
-计时）。超时才写出的回复不会被发送：守护进程会打日志
+认按 **10 分钟**守（守护进程以自身收到消息的时刻 `received_at`
+计时；本机实测过约 43 分钟的迟到回复也能发成，600 是留足余量又不
+喂死消息的取值）。超时才写出的回复不会被发送：守护进程会打日志
 `reply for <msg_id> closed ...`，并把文件归档到 `done/` 加
 `.EXPIRED` 标记（已发出一部分的标 `.PARTIAL`）。所以 agent 回合必
-须尽快产出回复；inbox hook 的唤醒间隔压到 5~10 秒就是为此。自己实
-测确认更晚的回复也能发成之后，可以调大 `reply_window_seconds`。
+须尽快产出回复；inbox hook 的唤醒间隔压到 5~10 秒就是为此。
 
 其他行为：
 

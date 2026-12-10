@@ -208,9 +208,10 @@ DEFAULT_CONFIG: dict = {
     # Passive replies older than this (seconds since the daemon received
     # the message) are archived EXPIRED instead of sent. The platform's
     # own documentation is inconsistent (5 minutes in one field, 60 in
-    # another); 300 is the conservative reading. Raise it only if you
-    # have measured later replies succeeding on your bot.
-    "reply_window_seconds": 300,
+    # another); on this bot a reply ~43 minutes late was measured to
+    # succeed (2026-11-12), so 600 keeps slow agent turns alive without
+    # feeding truly dead message ids.
+    "reply_window_seconds": 600,
     # Platform cap on passive replies per source message.
     "max_replies_per_message": 4,
     # Proactive sends: attempts before archiving as FAILED.
@@ -230,6 +231,26 @@ DEFAULT_CONFIG: dict = {
     "proactive_enabled": True,
     # Transcribe inbound voice attachments (platform ASR / STT pipeline).
     "voice_asr": True,
+    # Owner quick commands: an exact-match C2C text (ping / 状态 /
+    # status / 帮助 / help) is answered by the daemon itself through
+    # the normal outbox pipeline — no agent wake, ~1s latency. The
+    # inbox record is still written (audit + the woken worker stands
+    # down when it finds the record already answered).
+    "quick_commands": True,
+    # Display name of the agent behind the bridge, used in user-facing
+    # daemon texts (quick-command help). Set it to your own agent's
+    # name in your private config.json; never hardcode it here.
+    "agent_name": "Muse",
+    # Pre-download image/file attachments into state/attachments/ at
+    # intake and record local_path, so the agent never has to fetch
+    # QQ CDN URLs itself (shell-side fetches can stall for minutes).
+    "predownload_attachments": True,
+    # Attachments larger than this are not pre-downloaded.
+    "predownload_max_bytes": 25_000_000,
+    # Per-attachment pre-download timeout. QQ's CDN is unreachable
+    # from some networks (this VM included); the cap keeps a dead
+    # CDN from leaving tasks hanging, and the failure is logged.
+    "predownload_timeout_seconds": 20,
     # Process actions/ files: agent-driven API calls (see qqapi.py).
     "actions_enabled": True,
     # Localhost admin API port (127.0.0.1, token in state/admin.token);
@@ -238,6 +259,14 @@ DEFAULT_CONFIG: dict = {
     "heartbeat_seconds": 20,
     # Exit hard when the gateway has been silent this long (seconds).
     "liveness_timeout_seconds": 300,
+    # Restart the WebSocket client in-process when the gateway has been
+    # down this long (seconds). The SDK's own reconnect sometimes wedges
+    # after a single "Reconnecting" line (observed in production: no
+    # further attempts, no timeout, no thread exit, daemon alive but
+    # gateway-dead for 10+ minutes). This is the in-process recovery
+    # that replaces waiting for the external watchdog to kill the
+    # process; 0 disables it.
+    "gateway_recover_seconds": 120,
 }
 
 
@@ -255,13 +284,16 @@ def load_config() -> dict:
 
 _LIST_KEYS = ("allow_openids", "allow_group_member_openids", "block_openids")
 _BOOL_KEYS = ("typing", "group_full_messages", "actions_enabled",
-              "proactive_enabled", "voice_asr")
+              "proactive_enabled", "voice_asr", "quick_commands",
+              "predownload_attachments")
 _INT_KEYS = (
     "reply_window_seconds", "max_replies_per_message", "proactive_retries",
     "proactive_retry_delay_seconds", "heartbeat_seconds",
-    "liveness_timeout_seconds", "admin_port",
+    "liveness_timeout_seconds", "gateway_recover_seconds",
+    "admin_port", "predownload_max_bytes",
+    "predownload_timeout_seconds",
 )
-_STR_KEYS: tuple = ()
+_STR_KEYS = ("agent_name",)
 
 
 def sanitize_config(raw: dict, base: Optional[dict] = None) -> tuple:
@@ -333,6 +365,15 @@ def _write_json_atomic(path: Path, obj) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _fmt_uptime(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
 
 
 def _parse_iso(value: str) -> Optional[float]:
@@ -551,6 +592,12 @@ class Bridge:
         self.cfg = config
         self.parser = EventParser()
         self.bot_openids: set = set()
+        # Gateway health, for the in-process recovery loop in main():
+        # monotonic timestamp of the last disconnect (None while up),
+        # and whether READY has ever arrived (recovery must not fire
+        # during the initial connect).
+        self.gateway_down_since: Optional[float] = None
+        self.ever_ready = False
         self.session_store = WSSessionStore(
             base_dir=str(STATE), filename="ws_session.json"
         )
@@ -567,6 +614,7 @@ class Bridge:
         self._progress_file = STATE / "send_progress.json"
         # Media upload + voice transcription helpers (SDK-provided).
         self.uploader: Optional[MediaUploader] = None
+        self.downloader: Optional[AttachmentDownloader] = None
         self.stt: Optional[STTPipeline] = None
         self.stt_configured = resolve_stt_config({}) is not None
         if http_client is not None:
@@ -576,6 +624,7 @@ class Bridge:
                 cache_dir=str(STATE / "attachments"),
                 log_tag="QQBridge",
             )
+            self.downloader = downloader
             self.stt = STTPipeline(
                 http_client,
                 lambda: resolve_stt_config({}),
@@ -617,9 +666,23 @@ class Bridge:
             for value in (getattr(user, "id", ""), getattr(user, "user_openid", "")):
                 if value:
                     self.bot_openids.add(str(value))
+        self.ever_ready = True
+        self.gateway_down_since = None
         logger.info(
             "gateway READY; bot identity captured (%d id(s))", len(self.bot_openids)
         )
+
+    def on_disconnected(self) -> None:
+        """Record a gateway disconnect for the recovery loop.
+
+        ``bot_openids`` is cleared so ``gateway_ready`` (admin status,
+        heartbeat file, quick-command status) reflects the real state
+        instead of staying true forever after the first READY; on_ready
+        re-adds the ids when the gateway comes back.
+        """
+        if self.gateway_down_since is None:
+            self.gateway_down_since = time.monotonic()
+        self.bot_openids.clear()
 
     def get_session(self):
         session = self.session_store.get(self.app_id)
@@ -789,6 +852,16 @@ class Bridge:
                 logger.info("group sender %s... not in allowlist; dropped", sender[:8])
                 return
 
+        # Owner quick commands (C2C, exact match, no attachments) are
+        # answered by the daemon itself below — no agent wake needed.
+        quick_text = None
+        if (
+            event.chat_scope == "c2c"
+            and not attachments
+            and self.cfg.get("quick_commands", True)
+        ):
+            quick_text = self._quick_command_reply(content)
+
         target = INBOX / f"{msg_id}.json"
         if target.exists() or (DONE / f"{msg_id}.json").exists():
             return  # duplicate delivery
@@ -807,6 +880,8 @@ class Bridge:
             "received_at": datetime.now(timezone.utc).isoformat(),
             "tier": "owner",
         }
+        if quick_text is not None:
+            record["quick_command"] = True
         if event_type == "GROUP_MESSAGE_CREATE":
             record["full_message"] = True
         if event.msg_elements:
@@ -847,8 +922,121 @@ class Bridge:
             len(content),
             len(attachments),
         )
+        if quick_text is not None:
+            _write_json_atomic(
+                OUTBOX / f"{msg_id}.json", {"replies": [quick_text]}
+            )
+            logger.info("quick command answered by daemon for %s", msg_id)
+            return
+        if attachments and self.cfg.get("predownload_attachments", True):
+            asyncio.create_task(
+                self._predownload_attachments(msg_id, attachments)
+            )
         if event.chat_scope == "c2c" and self.cfg["typing"]:
             asyncio.create_task(self._send_typing(sender, msg_id))
+
+    # -- owner quick commands & attachment pre-download -------------------
+
+    def _quick_command_reply(self, content: str) -> Optional[str]:
+        """Daemon-answered owner shortcuts; None when not a command.
+
+        Exact match only (after strip; latin case-insensitive), so a
+        real message that merely starts with the same word still goes
+        to the agent.
+        """
+        text = content.strip()
+        low = text.lower()
+        uptime = _fmt_uptime(time.time() - self.started_at)
+        if low == "ping":
+            gateway = "正常" if self.bot_openids else "未就绪"
+            return f"pong · 桥已运行 {uptime} · 网关{gateway}"
+        if text in ("状态", "桥状态") or low == "status":
+            pending = sum(
+                1 for p in INBOX.glob("*.json") if not p.name.startswith(".")
+            )
+            gateway = "正常" if self.bot_openids else "未就绪"
+            typing = "开" if self.cfg.get("typing") else "关"
+            return (
+                f"桥状态 · 已运行 {uptime}\n"
+                f"网关 {gateway} · 白名单 {len(self.cfg.get('allow_openids', []))} 人"
+                f" · 待回复 {pending} 条\n"
+                f"回复窗口 {int(self.cfg.get('reply_window_seconds', 600))}s"
+                f" · 正在输入 {typing} · 快捷命令 开"
+            )
+        if text in ("帮助", "命令") or low in ("help", "commands"):
+            name = str(self.cfg.get("agent_name") or "Muse")
+            return (
+                f"这几个词桥本身秒回，不用等 {name} 醒：\n"
+                "ping — 看桥活没活\n"
+                "状态 — 桥的运行状态\n"
+                "帮助 — 这条说明\n"
+                f"其余消息都原样转给 {name} 本人。"
+            )
+        return None
+
+    async def _predownload_attachments(self, msg_id: str, attachments: list) -> None:
+        """Best-effort: cache image/file attachments locally and patch
+        ``local_path`` into the record (inbox, or done/ if the agent
+        was faster than the download)."""
+        if self.downloader is None:
+            return
+        cap = int(self.cfg.get("predownload_max_bytes", 25_000_000))
+        timeout = float(self.cfg.get("predownload_timeout_seconds", 20))
+        changed = False
+        attempted = False
+        for att in attachments:
+            url = str(att.get("url") or "")
+            if not url:
+                continue
+            size = att.get("size") or 0
+            if size and int(size) > cap:
+                continue
+            ctype = str(att.get("content_type") or "")
+            fname = str(att.get("filename") or "")
+            if is_voice_content_type(ctype, fname):
+                continue  # voice belongs to the ASR pipeline
+            attempted = True
+            try:
+                if ctype.startswith("image/"):
+                    coro = self.downloader.download_image(url, ctype, fname)
+                else:
+                    coro = self.downloader.download_document(url, fname)
+                local = await asyncio.wait_for(coro, timeout=timeout)
+            except Exception:
+                logger.debug("predownload failed for %s", msg_id, exc_info=True)
+                continue
+            if local:
+                att["local_path"] = local
+                changed = True
+        if not changed:
+            if attempted:
+                logger.info(
+                    "predownload: nothing cached for %s "
+                    "(CDN unreachable from here? worker falls back to url)",
+                    msg_id,
+                )
+            return
+        for home in (INBOX, DONE):
+            path = home / f"{msg_id}.json"
+            if not path.exists():
+                continue
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+                by_url = {a.get("url"): a for a in attachments}
+                for rec_att in record.get("attachments", []):
+                    src = by_url.get(rec_att.get("url"))
+                    if src and src.get("local_path"):
+                        rec_att["local_path"] = src["local_path"]
+                _write_json_atomic(path, record)
+                logger.info(
+                    "predownload: cached attachment(s) for %s", msg_id
+                )
+            except (json.JSONDecodeError, OSError):
+                logger.debug(
+                    "predownload record patch failed for %s",
+                    msg_id, exc_info=True,
+                )
+            break
 
     async def _send_typing(self, user_openid: str, msg_id: str) -> None:
         """Best-effort typing indicator for C2C conversations."""
@@ -1382,20 +1570,89 @@ class Bridge:
 
     # -- heartbeat file ----------------------------------------------------
 
+    def heartbeat_payload(self) -> dict:
+        """One heartbeat.json record.
+
+        ``gateway_ready`` / ``gateway_down_s`` let the external watchdog
+        tell a dead gateway from a dead process: the heartbeat itself is
+        written by a main-loop task and stays fresh even while the
+        gateway is wedged, which used to hide the wedge for 10+ minutes.
+        """
+        down_s = 0
+        if self.gateway_down_since is not None:
+            down_s = round(time.monotonic() - self.gateway_down_since)
+        return {
+            "ts": time.time(),
+            "pid": os.getpid(),
+            "inbox_pending": sum(
+                1 for p in INBOX.glob("*.json") if not p.name.startswith(".")
+            ),
+            "uptime_s": round(time.time() - self.started_at),
+            "gateway_ready": bool(self.bot_openids),
+            "gateway_down_s": down_s,
+        }
+
     async def heartbeat_loop(self) -> None:
         interval = float(self.cfg["heartbeat_seconds"])
         while True:
             try:
-                pending = sum(1 for p in INBOX.glob("*.json") if not p.name.startswith("."))
-                _write_json_atomic(STATE / "heartbeat.json", {
-                    "ts": time.time(),
-                    "pid": os.getpid(),
-                    "inbox_pending": pending,
-                    "uptime_s": round(time.time() - self.started_at),
-                })
+                _write_json_atomic(STATE / "heartbeat.json",
+                                   self.heartbeat_payload())
             except Exception:
                 logger.exception("heartbeat write failed")
             await asyncio.sleep(interval)
+
+
+def should_restart_gateway(
+    *,
+    healthy: bool,
+    ever_ready: bool,
+    down_since: Optional[float],
+    now: float,
+    threshold: float,
+    last_restart: float,
+    backoff: float,
+) -> bool:
+    """Pure decision rule for the in-process gateway recovery.
+
+    True only when the gateway has been continuously down for at least
+    ``threshold`` seconds, the daemon has been READY at least once
+    (never fire during the initial connect), and the cooldown since
+    the last restart attempt has passed.
+    """
+    if healthy or not ever_ready or down_since is None:
+        return False
+    if now - down_since < threshold:
+        return False
+    return now - last_restart >= backoff
+
+
+async def restart_gateway_client(ws: Any, api: Any, loop: Any) -> bool:
+    """Tear down the SDK WebSocket client and start a fresh one, in-process.
+
+    Used by the gateway recovery loop and the admin restart action.
+    The process, inbox/outbox queues and admin server all survive;
+    only the gateway connection is rebuilt (the SDK resumes the stored
+    session on the fresh client). Returns False when the restart could
+    not even be attempted (e.g. the gateway URL cannot be fetched);
+    the caller retries later with backoff.
+    """
+    try:
+        await ws.async_stop()
+    except Exception:
+        logger.exception("gateway restart: async_stop failed; continuing")
+    try:
+        gateway_url = await api.get_gateway_url()
+    except Exception:
+        logger.exception("gateway restart: could not fetch gateway URL")
+        return False
+    try:
+        ws.start(gateway_url, loop)
+    except Exception:
+        logger.exception("gateway restart: ws.start failed")
+        return False
+    logger.info("gateway restart: WS client restarted in-process")
+    return True
 
 
 async def main() -> int:
@@ -1434,6 +1691,10 @@ async def main() -> int:
         _touch()
         logger.info("gateway connected")
 
+    def _on_disconnected() -> None:
+        logger.warning("gateway disconnected")
+        bridge.on_disconnected()
+
     def _on_ready(ready: Any) -> None:
         _touch()
         bridge.on_ready(ready)
@@ -1453,7 +1714,7 @@ async def main() -> int:
         on_message_event=bridge.on_message_event,
         on_interaction_event=bridge.on_interaction_event,
         on_connected=_on_connected,
-        on_disconnected=lambda: logger.warning("gateway disconnected"),
+        on_disconnected=_on_disconnected,
         on_fatal_error=lambda code, msg: logger.error(
             "gateway fatal error [%s]: %s", code, msg
         ),
@@ -1476,6 +1737,10 @@ async def main() -> int:
 
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
+    # Set by the admin restart-gateway action; the recovery loop below
+    # performs the actual restart (it runs in the main loop, the admin
+    # server runs in its own thread and must not touch the WS client).
+    restart_event = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             loop.add_signal_handler(sig, stop_event.set)
@@ -1510,6 +1775,57 @@ async def main() -> int:
                 bridge.reload_config()
             except Exception:
                 logger.exception("config reload check failed")
+
+    async def gateway_recovery_loop() -> None:
+        # The SDK's own reconnect sometimes wedges after a single
+        # "Reconnecting" log line (observed in production: no further
+        # attempts, no timeout, no thread exit; daemon alive but
+        # gateway-dead for 10+ minutes while the heartbeat file stayed
+        # fresh, so the external watchdog could not see the wedge).
+        # If the gateway stays down past the threshold, restart the WS
+        # client in-process instead of waiting for a process restart.
+        threshold = float(config["gateway_recover_seconds"])
+        if threshold <= 0:
+            return
+        last_restart = 0.0
+        backoff = 60.0
+        while True:
+            await asyncio.sleep(5)
+            if restart_event.is_set():
+                restart_event.clear()
+                backoff = 60.0
+                if bridge.ever_ready:
+                    logger.info("gateway restart requested via admin API")
+                    await restart_gateway_client(ws, api, loop)
+                continue
+            thread = getattr(ws, "_ws_thread", None)
+            thread_alive = bool(thread is not None and thread.is_alive())
+            healthy = bool(bridge.bot_openids) and thread_alive
+            now = time.monotonic()
+            if not should_restart_gateway(
+                healthy=healthy,
+                ever_ready=bridge.ever_ready,
+                down_since=bridge.gateway_down_since,
+                now=now,
+                threshold=threshold,
+                last_restart=last_restart,
+                backoff=backoff,
+            ):
+                if healthy:
+                    backoff = 60.0
+                continue
+            last_restart = now
+            backoff = min(backoff * 2, 300.0)
+            down_for = now - (bridge.gateway_down_since or now)
+            logger.warning(
+                "gateway down %.0fs; restarting WS client in-process",
+                down_for,
+            )
+            ok = await restart_gateway_client(ws, api, loop)
+            if ok:
+                # Give the fresh client a full threshold to reach READY
+                # before the next intervention is considered.
+                bridge.gateway_down_since = now
 
     admin_server = None
     admin_port = int(config.get("admin_port", 0))
@@ -1548,6 +1864,13 @@ async def main() -> int:
             )
             return True, f"queued as {name}"
 
+        def _restart_gateway() -> tuple:
+            # Only signals the recovery loop; the restart itself runs
+            # in the main loop within seconds (the admin server must
+            # not touch the WS client from its own thread).
+            restart_event.set()
+            return True, "gateway restart requested; WS client restarts in-process"
+
         facade = AdminFacade(
             status=lambda: {
                 "pid": os.getpid(),
@@ -1560,6 +1883,7 @@ async def main() -> int:
             put_config=_put_config,
             events_tail=_events_tail,
             queue_push=_queue_push,
+            restart_gateway=_restart_gateway,
         )
         token = ensure_token(STATE)
         admin_server = AdminServer(admin_port, token, facade)
@@ -1573,6 +1897,7 @@ async def main() -> int:
         asyncio.create_task(bridge.actions_loop()),
         asyncio.create_task(config_loop()),
         asyncio.create_task(liveness_loop()),
+        asyncio.create_task(gateway_recovery_loop()),
     ]
     logger.info("qq-bridge running; watching %s and %s", OUTBOX, PROACTIVE)
     try:
@@ -1580,7 +1905,14 @@ async def main() -> int:
     finally:
         for watcher in watchers:
             watcher.cancel()
-        ws.stop()
+        # async_stop is the SDK's proper shutdown: it stops the WS
+        # thread's loop and joins the thread. The old bare ws.stop()
+        # is a coroutine that was never awaited (RuntimeWarning on
+        # every shutdown) and never actually stopped anything.
+        try:
+            await ws.async_stop()
+        except Exception:
+            logger.exception("gateway async_stop failed during shutdown")
         logger.info("qq-bridge stopped")
     return 0
 

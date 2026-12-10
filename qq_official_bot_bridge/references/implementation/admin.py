@@ -10,6 +10,9 @@ editing files by hand:
                         hot-reloads it within seconds
     GET  /api/events?n= last N lifecycle/interaction events
     POST /api/push      queue a proactive message {scene,target,content}
+    POST /api/restart-gateway
+                        restart the gateway WebSocket client in-process
+                        (same process, stored session resumed)
 
 Every request needs the header ``X-Admin-Token`` matching the token in
 ``state/admin.token`` (created 0600 on first start).  The server is
@@ -36,12 +39,14 @@ class AdminFacade:
         put_config: Callable[[dict], tuple],
         events_tail: Callable[[int], list],
         queue_push: Callable[[dict], tuple],
+        restart_gateway: Optional[Callable[[], tuple]] = None,
     ) -> None:
         self.status = status
         self.get_config = get_config
         self.put_config = put_config
         self.events_tail = events_tail
         self.queue_push = queue_push
+        self.restart_gateway = restart_gateway
 
 
 def ensure_token(state_dir: Path) -> str:
@@ -138,6 +143,12 @@ class AdminServer(threading.Thread):
                         self._send(400, {"error": "invalid JSON body"})
                         return
                     ok, message = facade_ref.queue_push(payload)
+                    self._send(200 if ok else 400, {"ok": ok, "message": message})
+                elif self.path == "/api/restart-gateway":
+                    if facade_ref.restart_gateway is None:
+                        self._send(503, {"error": "gateway restart not configured"})
+                        return
+                    ok, message = facade_ref.restart_gateway()
                     self._send(200 if ok else 400, {"ok": ok, "message": message})
                 else:
                     self._send(404, {"error": "not found"})
